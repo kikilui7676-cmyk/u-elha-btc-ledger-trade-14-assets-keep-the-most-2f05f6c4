@@ -1,192 +1,167 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot: equal-weight basket (ETH/SOL/RAY vs BTC) with downside guards.
+"""BTC Ledger bot — buy-and-hold basket with hard downside exits.
 
-Reads one BTC-quoted 15-minute candle per line on stdin (JSON) and answers
-exactly one decision line per candle on stdout:
-  {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
+Reads one BTC-quoted 15-minute candle per line on stdin
+({"asset","t","open","high","low","close","volume":"0"}) and answers
+exactly one JSON decision per line on stdout before the next line.
 
-Strategy (see STRATEGY.md): buy 33% of holdings in each of ETH, SOL, RAY
-on the first step, then hold with two exits and no re-entry:
-  * per-asset trailing stop: sell all when the close falls 5% below the
-    peak close since entry;
-  * portfolio circuit breaker: sell all when the equal-weight basket index
-    falls 3.5% below its peak.
-The bot tracks its own BTC balance, positions and pending fills in exact
-integers (pBTC / 1e-12 units), replicating the ledger's fill rules, so its
-position-size math matches the engine. Fully deterministic: no randomness,
-no clocks, no I/O besides stdin/stdout, no state beyond the candle stream.
+Strategy (see STRATEGY.md): on the first three steps, buy an
+equal-weight basket of ETH, SOL and RAY against BTC (33% of total
+holdings each, falling back to 25% then 20% when the free BTC does
+not cover it). Afterwards hold, with two hard exits and no re-entry:
+a 5% trailing stop per asset, and a 3.5% circuit breaker on the
+equal-weight basket index. Every exit sells the whole position.
+
+All money is exact integers: pBTC (1e-12 BTC) for BTC amounts and
+1e-12 units for asset quantities. The bot keeps its own replica of
+the house ledger so it can size orders against total holdings E:
+a buy/sell decided now fills at the asset's next candle open with
+a 0.3% fee, so pending fills are applied when that asset's next
+line arrives, using that line's open. No randomness, no clock,
+no network: the decision stream is a pure function of the candles.
 """
 
-import sys
 import json
+import sys
+from fractions import Fraction
 
-SCALE = 10 ** 12            # pBTC per BTC; also 1e-12 units per whole unit
-STEP_MS = 15 * 60 * 1000
 ASSETS = ("ETH", "SOL", "RAY")
 
-BUY_PCT = 33                # % of total holdings per asset at entry
-STOP_PCT = 0.05             # per-asset trailing stop, fraction below peak
-BREAKER_PCT = 0.035         # portfolio circuit breaker, fraction below peak
-FEE_NUM = 9970              # 0.3% fee: keep 9970/10000
+START_PBTC = 10 ** 12          # 1 BTC of paper money, in pBTC
+QTY_PER_UNIT = 10 ** 12        # quantities count 1e-12 units
+FEE_NUM = 9970                 # 0.3% fee: keep 9970 of every 10000
+FEE_DEN = 10000
+
+ENTRY_PCTS = (33, 25, 20)      # buy sizing ladder, % of total holdings
+ENTRY_STEPS = 3                # entry window: steps 0, 1, 2
+STOP_NUM = 19                  # trailing stop: sell when close*20 <= peak*19
+STOP_DEN = 20                  #   (a 5% fall from the peak close)
+BREAKER_NUM = 193              # basket breaker: sell when index*200 <= peak*193
+BREAKER_DEN = 200              #   (a 3.5% fall from the index peak)
 
 
-def after_fee(x):
-    return x * FEE_NUM // 10000
+def after_fee(amount):
+    return amount * FEE_NUM // FEE_DEN
 
 
-def value(qty, price):
-    return qty * price // SCALE
+def value_of(qty, price):
+    return qty * price // QTY_PER_UNIT
+
+
+class Book:
+    """The bot's own replica of the house ledger for one asset."""
+
+    def __init__(self):
+        self.qty = 0            # position, 1e-12 units
+        self.pending_buy = 0    # pBTC spend waiting to fill
+        self.pending_sell = 0   # quantity waiting to fill
+        self.latest_close = 0   # last close seen, pBTC per unit
+        self.seen = 0           # lines seen for this asset (= step index)
+        self.entered = False    # a buy was decided for this asset
+        self.peak = 0           # peak close since entry
 
 
 class Bot:
     def __init__(self):
-        self.btc = SCALE                    # BTC balance, pBTC (model)
-        self.qty = {a: 0 for a in ASSETS}   # position quantities, 1e-12 units
-        self.latest = {}                    # latest close per asset, pBTC
-        self.base = {}                      # first close seen per asset
-        self.peak = {a: 0 for a in ASSETS}  # peak close since entry
-        self.holding = {a: False for a in ASSETS}
-        self.basket_peak = 1.0              # basket index is 1.0 at entry by
-        # construction (each asset's first close / itself), so anchor the
-        # circuit-breaker peak there instead of the first computed value
-        self.pending = []                   # (asset, side, amount, step)
-        self.bought = set()                 # assets successfully bought once
-        self.t0 = None                      # close time of the first step seen
-        self.step = -1                      # current step index, relative to t0
+        self.balance = START_PBTC
+        self.books = {a: Book() for a in ASSETS}
+        self.anchor = {}        # asset -> close at basket completion
+        self.index_peak = None  # peak of the basket index (Fraction)
 
-    # -- internal ledger: apply fills the engine already executed ---------
-    def _apply_pending(self, asset, open_price, step):
-        """Apply this asset's pending order from the previous step, which
-        filled at this step's open before this line was sent."""
-        rest = []
-        for (a, side, amount, decided) in self.pending:
-            if a == asset and decided == step - 1:
-                if side == "buy":
-                    q = after_fee(amount) * SCALE // open_price
-                    if q:
-                        self.btc -= amount
-                        self.qty[a] += q
-                else:
-                    gross = value(amount, open_price)
-                    self.btc += after_fee(gross)
-                    self.qty[a] -= amount
-            else:
-                rest.append((a, side, amount, decided))
-        self.pending = rest
+    def holdings(self):
+        total = self.balance
+        for book in self.books.values():
+            if book.qty and book.latest_close:
+                total += value_of(book.qty, book.latest_close)
+        return total
 
-    def _drop_stale_pending(self, step):
-        """Orders decided two or more steps ago that never filled were
-        rejected by the engine (asset had no candle at the next step)."""
-        self.pending = [p for p in self.pending if p[3] > step - 2]
+    def basket_index(self):
+        """Mean of close/anchor across the basket, once it is complete."""
+        if len(self.anchor) != len(ASSETS):
+            return None
+        total = Fraction(0)
+        for asset in ASSETS:
+            book = self.books[asset]
+            total += Fraction(book.latest_close, self.anchor[asset])
+        return total / len(ASSETS)
 
-    # -- portfolio model --------------------------------------------------
-    def _equity(self):
-        e = self.btc
-        for a in ASSETS:
-            if self.qty[a] and a in self.latest:
-                e += value(self.qty[a], self.latest[a])
-        return e
+    def decide(self, line):
+        asset = line["asset"]
+        book = self.books[asset]
+        open_price = int(line["open"])
+        close = int(line["close"])
 
-    def _free_btc(self):
-        """BTC available for a new buy: balance less spends of buys still
-        waiting to fill (matches the engine's insufficient_btc check)."""
-        waiting = sum(p[2] for p in self.pending if p[1] == "buy")
-        return self.btc - waiting
+        # 1. Settle this asset's pending fills at this line's open.
+        if book.pending_buy:
+            spend = book.pending_buy
+            book.pending_buy = 0
+            bought = after_fee(spend) * QTY_PER_UNIT // open_price
+            if bought:
+                self.balance -= spend
+                book.qty += bought
+        if book.pending_sell:
+            qty = book.pending_sell
+            book.pending_sell = 0
+            book.qty -= qty
+            self.balance += after_fee(value_of(qty, open_price))
 
-    def _basket_index(self):
-        """Equal-weight index of latest closes, normalised to first closes."""
-        tot = 0.0
-        n = 0
-        for a in ASSETS:
-            if a in self.latest and a in self.base and self.base[a]:
-                tot += self.latest[a] / self.base[a]
-                n += 1
-        return tot / n if n else 0.0
+        book.latest_close = close
+        step = book.seen
+        book.seen += 1
 
-    # -- decisions --------------------------------------------------------
-    def decide(self, asset, t, open_price, close_price):
-        if self.t0 is None:
-            self.t0 = t - (t % STEP_MS)
-        step = (t - self.t0) // STEP_MS
-        self.step = step
-        self._drop_stale_pending(step)
-        self._apply_pending(asset, open_price, step)
-        self.latest[asset] = close_price
-        if asset not in self.base:
-            self.base[asset] = close_price
+        # 2. Entry: steps 0-2, once per asset, no re-entry.
+        if not book.entered and step < ENTRY_STEPS:
+            reserved = sum(b.pending_buy for b in self.books.values())
+            free = self.balance - reserved
+            total = self.holdings()
+            for pct in ENTRY_PCTS:
+                spend = total * pct // 100
+                if spend <= free:
+                    book.pending_buy = spend
+                    book.entered = True
+                    book.peak = close
+                    if not self.anchor and all(
+                        b.entered for b in self.books.values()
+                    ):
+                        # Basket complete: anchor the index at 1.0 here.
+                        for name in ASSETS:
+                            self.anchor[name] = self.books[name].latest_close
+                        self.index_peak = Fraction(1)
+                    return {"action": "buy", "pct": pct}
+            return {"action": "hold"}
 
-        # Entry: first steps only, 33% of holdings into each asset. The
-        # retry window (steps 0-2) covers a buy the bot's own sizing
-        # refused on step 0; once an asset is bought it is never re-bought.
-        if step <= 2 and not self.holding[asset] and asset not in self.bought:
-            return self._try_buy(asset, BUY_PCT)
-
-        # Guard state.
-        if close_price > self.peak[asset]:
-            self.peak[asset] = close_price
-        basket = self._basket_index()
-        if basket > self.basket_peak:
-            self.basket_peak = basket
-
-        if self.holding[asset]:
-            drawdown = close_price / self.peak[asset] - 1.0 if self.peak[asset] else 0.0
-            basket_dd = basket / self.basket_peak - 1.0 if self.basket_peak else 0.0
-            if drawdown <= -STOP_PCT or basket_dd <= -BREAKER_PCT:
-                self.holding[asset] = False
-                self._record_sell(asset)
+        # 3. Exits, only while holding a position (and none pending out).
+        if book.qty > 0 and not book.pending_sell:
+            if close > book.peak:
+                book.peak = close
+            if close * STOP_DEN <= book.peak * STOP_NUM:
+                book.pending_sell = book.qty
                 return {"action": "sell", "pct": 100}
-        return {"action": "hold"}
+            index = self.basket_index()
+            if index is not None:
+                if index > self.index_peak:
+                    self.index_peak = index
+                if index * BREAKER_DEN <= self.index_peak * BREAKER_NUM:
+                    book.pending_sell = book.qty
+                    return {"action": "sell", "pct": 100}
 
-    def _try_buy(self, asset, pct):
-        """Buy pct% of holdings if the spend fits in free BTC, else try
-        smaller whole percents down to the 20% minimum; else hold."""
-        equity = self._equity()
-        free = self._free_btc()
-        for p in (pct, 25, 20):
-            spend = equity * p // 100
-            if spend > 0 and spend <= free:
-                self.holding[asset] = True
-                self.bought.add(asset)
-                self.peak[asset] = self.latest[asset]
-                self.pending.append((asset, "buy", spend, self.step))
-                return {"action": "buy", "pct": p}
         return {"action": "hold"}
-
-    def _record_sell(self, asset):
-        """Record the pending sell of the whole position at the latest close
-        (the engine caps the quantity at the position, so asking for 100%
-        of holdings always closes it)."""
-        equity = self._equity()
-        want = equity  # pct 100
-        q = want * SCALE // self.latest[asset] if self.latest[asset] else 0
-        q = min(q, self.qty[asset])
-        if q > 0:
-            selling = sum(p[2] for p in self.pending
-                          if p[1] == "sell" and p[0] == asset)
-            if self.qty[asset] - selling > 0:
-                self.pending.append((asset, "sell", q, self.step))
 
 
 def main():
     bot = Bot()
     out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            line = json.loads(raw)
+        except ValueError:
             out.write('{"action":"hold"}\n')
             out.flush()
             continue
-        try:
-            msg = json.loads(line)
-            asset = msg["asset"]
-            t = int(msg["t"])
-            open_price = int(msg["open"])
-            close_price = int(msg["close"])
-            if asset not in ASSETS or open_price <= 0 or close_price <= 0:
-                raise ValueError("bad candle")
-            decision = bot.decide(asset, t, open_price, close_price)
-        except Exception:
-            decision = {"action": "hold"}
+        decision = bot.decide(line)
         out.write(json.dumps(decision, separators=(",", ":")) + "\n")
         out.flush()
 
